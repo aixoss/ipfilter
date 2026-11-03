@@ -118,8 +118,11 @@ int fr_check_outbound __P((struct ifnet *, struct mbuf *, outbound_fw_args_t *))
 #endif
 extern int (*ip_fltr_in_hook)(struct mbuf **, void **) ;
 extern int (*ip_fltr_out_hook)(struct ifnet *, struct mbuf **, int, struct ifnet *);
+int (*ip_fltr_in_old)(struct mbuf **, void **) = NULL;
+int (*ip_fltr_out_old)(struct ifnet *, struct mbuf **, int, struct ifnet *) = NULL;
 int ipf_fltr_in __P((struct mbuf **, void**));
 int ipf_fltr_out __P((struct ifnet *, struct mbuf **, int, struct ifnet *));
+void ipf_chk_hooks __P((void));
 
 int ipfopen __P((dev_t, u_long, chan_t, int));
 int ipfclose __P((dev_t, chan_t));
@@ -318,6 +321,8 @@ int ipfattach()
 	inbound_fw = fr_check_inbound;
 	outbound_fw = fr_check_outbound;
 #endif
+	ip_fltr_in_old = ip_fltr_in_hook;
+	ip_fltr_out_old = ip_fltr_out_hook;
 	ip_fltr_in_hook = ipf_fltr_in;
 	ip_fltr_out_hook = ipf_fltr_out;
 	fr_running = 1;
@@ -392,8 +397,8 @@ int ipldetach()
 	inbound_fw = NULL;
 	outbound_fw = NULL;
 #endif
-	ip_fltr_in_hook = NULL;
-	ip_fltr_out_hook = NULL;
+	ip_fltr_in_hook = ip_fltr_in_old;
+	ip_fltr_out_hook = ip_fltr_out_old;
 	(void) frflush(IPL_LOGIPF, 0, FR_INQUE|FR_OUTQUE|FR_INACTIVE);
 	(void) frflush(IPL_LOGIPF, 0, FR_INQUE|FR_OUTQUE);
 
@@ -449,15 +454,27 @@ int ipf_fltr_in(m_pp, args)
 struct mbuf **m_pp;
 void **args;
 {
-	struct mbuf *m = *m_pp;
+	struct mbuf *m;
 	struct ip *ip;
 	struct ifnet *ifp;
-	int rc;
+
+	/*
+	 * Run previous inbound filter (AIX IPsec fltr_in_chk) first.
+	 * For IPsec traffic, packet is already decrypted plaintext by ipsec_decap_hook.
+	 */
+	if (ip_fltr_in_old != NULL && ip_fltr_in_old(m_pp, args) != 0) {
+		return 1;
+	}
+
+	m = *m_pp;
+	if (m == NULL) {
+		return 1;
+	}
 
 	ip = mtod(m, struct ip *);
 	ifp = m->m_pkthdr.rcvif;
 
-	return(fr_check (ip, ip->ip_hl << 2, ifp, 0, m_pp));
+	return (fr_check(ip, ip->ip_hl << 2, ifp, 0, m_pp));
 }
 
 
@@ -470,12 +487,32 @@ struct mbuf **mp;
 int flags;
 struct ifnet *args;
 {
-	/* struct mbuf *m = *mp; */
 	struct ip *ip;
+	int rc;
+
+	if (*mp == NULL) {
+		return 1;
+	}
 
 	ip = mtod(*mp, struct ip *);
 
-	return(fr_check (ip, ip->ip_hl << 2, ifp, 1, mp));
+	/*
+	 * Run IPFilter fr_check() FIRST on cleartext packet before IPsec encrypts it.
+	 */
+	rc = fr_check(ip, ip->ip_hl << 2, ifp, 1, mp);
+	if (rc != 0 || *mp == NULL) {
+		return rc;
+	}
+
+	/*
+	 * If IPFilter allows packet, run previous outbound filter (AIX IPsec fltr_out_chk)
+	 * SECOND to match IPsec policy and perform encapsulation/encryption (ipsp_encapsulate).
+	 */
+	if (ip_fltr_out_old != NULL) {
+		return (ip_fltr_out_old(ifp, mp, flags, args));
+	}
+
+	return 0;
 }
 
 #if 0
@@ -2007,4 +2044,21 @@ char *name;
 int v;
 {
 	return NULL;
+}
+
+
+void ipf_chk_hooks()
+{
+	if (fr_running <= 0)
+		return;
+
+	if (ip_fltr_in_hook != ipf_fltr_in) {
+		ip_fltr_in_old = ip_fltr_in_hook;
+		ip_fltr_in_hook = ipf_fltr_in;
+	}
+
+	if (ip_fltr_out_hook != ipf_fltr_out) {
+		ip_fltr_out_old = ip_fltr_out_hook;
+		ip_fltr_out_hook = ipf_fltr_out;
+	}
 }

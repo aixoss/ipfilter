@@ -876,6 +876,9 @@ int fr_slowtimer()
 #endif
 	int _cpu_idx_global = IPF_PERCPU_IDX_INIT;
 	READ_ENTER_PERCPU(&ipf_global_pcpu, _cpu_idx_global);
+#if defined(AIX)
+	ipf_chk_hooks();
+#endif
 	fr_fragexpire();
 	fr_timeoutstate();
 	fr_natexpire();

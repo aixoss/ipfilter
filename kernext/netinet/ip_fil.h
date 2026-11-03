@@ -1362,6 +1362,7 @@ extern	int	frrequest __P((int, ioctlcmd_t, caddr_t, int, int));
 extern	char	*getifname __P((struct ifnet *));
 extern	int	iplattach __P((void));
 extern	int	ipldetach __P((void));
+extern	void	ipf_chk_hooks __P((void));
 extern	u_short	ipf_cksum __P((u_short *, int));
 extern	int	copyinptr __P((void *, void *, size_t));
 extern	int	copyoutptr __P((void *, void *, size_t));
