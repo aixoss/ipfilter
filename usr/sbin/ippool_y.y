@@ -174,9 +174,28 @@ role:
 
 ipftree:
 	IPT_TYPE '=' IPT_TREE number start addrlist end
-					{ strncpy(iplo.ipo_name, $4,
+					{ ip_pool_node_t *cur, *prev, *next;
+
+					  strncpy(iplo.ipo_name, $4,
 						  sizeof(iplo.ipo_name));
-					  $$ = $6;
+
+					  /*
+					   * addrlist is built by left recursion (prepend),
+					   * which leaves nodes in the reverse of the order
+					   * they appeared in the file.  Reverse once here so
+					   * the list order matches the file/table order
+					   * again, without reintroducing the deep grammar
+					   * recursion the left-recursive rule avoids.
+					   */
+					  prev = NULL;
+					  cur = $6;
+					  while (cur != NULL) {
+						  next = cur->ipn_next;
+						  cur->ipn_next = prev;
+						  prev = cur;
+						  cur = next;
+					  }
+					  $$ = prev;
 					}
 	;
 
