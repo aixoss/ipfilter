@@ -1538,8 +1538,9 @@ typedef union {
 #if defined(_AIX51)
 
 # define IPF_MAX_CPUS          256
+# define IPF_MAX_SYSTEM_CPUS   2048                /* Statically sized to 2048 for AIX 7.2/7.3 forward binary compatibility */
 # define IPF_PERCPU_IDX_INIT   (-1)
-# define IPF_WRITE_SENTINEL    (IPF_MAX_CPUS - 1)  /* write-lock sentinel */
+# define IPF_WRITE_SENTINEL    (IPF_MAX_CPUS)      /* Shifted to 256 to avoid slot 255 read collisions */
 
 
 /*
@@ -1559,32 +1560,29 @@ typedef union {
  * struct definition would cause the preprocessor to expand them into dotted
  * expressions, producing a syntax error.
  *
- * Sentinel values for _cpu_idx (matching ipsec/lock.h convention):
+ * Sentinel values for _cpu_idx:
  *   IPF_PERCPU_IDX_INIT  (-1)          : no lock held
  *   0 .. IPF_MAX_CPUS-1                : per-CPU read lock held on that slot
- *   IPF_MAX_CPUS-1  (write sentinel)   : all slots write-locked
- * Note: WRITE_ENTER_PERCPU sets _cpu_idx = IPF_MAX_CPUS-1 (not IPF_MAX_CPUS)
- * so RWLOCK_EXIT_PERCPU can distinguish write mode without a separate value
- * that is out of the valid slot range.
+ *   IPF_MAX_CPUS    (write sentinel)   : all slots write-locked
+ * Note: WRITE_ENTER_PERCPU sets _cpu_idx = IPF_WRITE_SENTINEL (IPF_MAX_CPUS)
+ * to distinguish write mode from read mode. This avoids colliding with the
+ * read lock of the last CPU (slot IPF_MAX_CPUS-1 = 255) on systems with
+ * IPF_MAX_CPUS or more logical CPUs.
  *
- * ipfc_isr[IPF_MAX_CPUS] -- per-CPU saved interrupt priority level.
+ * ipfc_isr[IPF_MAX_SYSTEM_CPUS] -- physical-CPU saved interrupt priority level.
  *
- * The original single ipfc_isr caused a race: READ_ENTER_PERCPU (called from
- * fr_slowtimer at INTTIMER priority) and WRITE_ENTER_PERCPU (called from
- * ioctl / frrequest at INTBASE) both store their saved IPL into the one field
- * concurrently.  Whichever stores last wins, so RWLOCK_EXIT_PERCPU restores
- * the wrong IPL -- observed as intpri=5 (INTTIMER) after ioctl returns, which
- * triggers the specfs_intsdisabled assert.
+ * Fix: each CPU saves i_disable() into its own dedicated physical CPU slot,
+ * completely decoupled from the modulo-mapped lock slots. Since the thread
+ * is pinned to the physical CPU while running at PL_IMP, physical CPU index
+ * is stable and can be safely read back during release.
  *
- * Fix: each CPU saves i_disable() into its own ipfc_isr[cpu_slot]:
+ *   READ path  (lock_slot = IPF_CPU_INDEX, phys_cpu = (int)mycpu()):
+ *     ipfc_isr[phys_cpu] = i_disable(PL_IMP)
+ *     RWLOCK_EXIT_PERCPU: i_enable(ipfc_isr[(int)mycpu()])
  *
- *   READ path  (slot = IPF_CPU_INDEX):
- *     ipfc_isr[slot] = i_disable(PL_IMP)   <- only writes slot N
- *     RWLOCK_EXIT_PERCPU: i_enable(ipfc_isr[_held])  (_held == slot N)
- *
- *   WRITE path (slot = IPF_WRITE_SENTINEL, actual CPU = IPF_CPU_INDEX):
- *     ipfc_isr[IPF_CPU_INDEX] = i_disable(PL_IMP)  <- only writes the ioctl CPU's slot
- *     RWLOCK_EXIT_PERCPU: i_enable(ipfc_isr[IPF_CPU_INDEX])
+ *   WRITE path (lock_slot = IPF_WRITE_SENTINEL, phys_cpu = (int)mycpu()):
+ *     ipfc_isr[phys_cpu] = i_disable(PL_IMP)
+ *     RWLOCK_EXIT_PERCPU: i_enable(ipfc_isr[(int)mycpu()])
  *
  * Because i_disable(PL_IMP) blocks the timer interrupt, the scheduler cannot
  * run and IPF_CPU_INDEX at release time is guaranteed to be the same CPU as
@@ -1610,19 +1608,19 @@ typedef union {
 typedef struct ipfrwlock_percpu {
 	DRW_lock	*ipf_cpu_lk[IPF_MAX_CPUS];
 	char		*ipfc_lname;		 /* avoids collision with #define ipf_lname */
-	int		 ipfc_isr[IPF_MAX_CPUS]; /* per-CPU saved IPL -- one slot per CPU   */
+	int		 ipfc_isr[IPF_MAX_SYSTEM_CPUS]; /* physical-CPU saved IPL -- race-free up to 2048 CPUs */
 #  ifdef IPFDEBUG
-	void		*ipfc_caller[IPF_MAX_CPUS];  /* getcaller()  -- direct caller         */
-	void		*ipfc_caller2[IPF_MAX_CPUS]; /* getcaller2() -- caller's caller        */
-	void		*ipfc_caller3[IPF_MAX_CPUS]; /* getcaller3() -- caller's caller's caller */
-	tid_t		 ipfc_tid[IPF_MAX_CPUS];     /* thread_self() at read-lock acquire    */
+	void		*ipfc_caller[IPF_MAX_SYSTEM_CPUS];  /* getcaller()  -- direct caller         */
+	void		*ipfc_caller2[IPF_MAX_SYSTEM_CPUS]; /* getcaller2() -- caller's caller        */
+	void		*ipfc_caller3[IPF_MAX_SYSTEM_CPUS]; /* getcaller3() -- caller's caller's caller */
+	tid_t		 ipfc_tid[IPF_MAX_SYSTEM_CPUS];     /* thread_self() at read-lock acquire    */
 #  endif /* IPFDEBUG */
 } ipfrwlock_percpu_t;
 #  else  /* !_KERNEL -- userland stub: opaque type, same size not required */
 typedef struct ipfrwlock_percpu {
 	void		*ipf_cpu_lk[IPF_MAX_CPUS];
 	char		*ipfc_lname;
-	int		 ipfc_isr[IPF_MAX_CPUS];
+	int		 ipfc_isr[IPF_MAX_SYSTEM_CPUS];
 } ipfrwlock_percpu_t;
 #  endif /* _KERNEL */
 
@@ -1681,8 +1679,9 @@ typedef struct ipfrwlock_percpu {
 #  define READ_ENTER_PERCPU(x, _cpu_idx)				\
 	do {								\
 		int _isr = i_disable(PL_IMP);				\
-		(_cpu_idx) = IPF_CPU_INDEX;				\
-		(x)->ipfc_isr[(_cpu_idx)] = _isr;			\
+		int _real_cpu = (int)mycpu();				\
+		(_cpu_idx) = _real_cpu % IPF_MAX_CPUS;			\
+		(x)->ipfc_isr[_real_cpu] = _isr;			\
 		if ((x)->ipf_cpu_lk[(_cpu_idx)] != NULL)		\
 			drw_lock_read((x)->ipf_cpu_lk[(_cpu_idx)]);	\
 	} while (0)
@@ -1701,7 +1700,7 @@ typedef struct ipfrwlock_percpu {
 	do {								\
 		int _i;							\
 		int _wisr = i_disable(PL_IMP);				\
-		int _wcpu = IPF_CPU_INDEX;				\
+		int _wcpu = (int)mycpu();				\
 		(x)->ipfc_isr[_wcpu] = _wisr;				\
 		(_cpu_idx) = IPF_WRITE_SENTINEL;			\
 		for (_i = 0; _i < IPF_MAX_CPUS; _i++)			\
@@ -1750,22 +1749,16 @@ typedef struct ipfrwlock_percpu {
 		(_cpu_idx) = IPF_PERCPU_IDX_INIT;			\
 		if (_held == IPF_WRITE_SENTINEL) {			\
 			int _i;						\
-			int _wcpu_exit = IPF_CPU_INDEX;			\
+			int _wcpu_exit = (int)mycpu();			\
 			for (_i = IPF_MAX_CPUS - 1; _i >= 0; _i--)	\
 				if ((x)->ipf_cpu_lk[_i] != NULL)	\
 					drw_lock_done((x)->ipf_cpu_lk[_i]);\
-			/* Restore the IPL saved by WRITE_ENTER_PERCPU  \
-			 * into this CPU's own slot.  i_disable() blocks \
-			 * the timer interrupt so the scheduler cannot   \
-			 * run -- IPF_CPU_INDEX is stable until i_enable. */\
 			i_enable((x)->ipfc_isr[_wcpu_exit]);		\
 		} else if (_held >= 0 && _held < IPF_MAX_CPUS) {	\
 			if ((x)->ipf_cpu_lk[_held] != NULL)		\
 				drw_lock_done((x)->ipf_cpu_lk[_held]);	\
-			/* _held is exactly the slot READ_ENTER_PERCPU  \
-			 * used, so ipfc_isr[_held] holds this CPU's    \
-			 * saved IPL -- no aliasing with other CPUs.     */\
-			i_enable((x)->ipfc_isr[_held]);			\
+			int _real_cpu = (int)mycpu();			\
+			i_enable((x)->ipfc_isr[_real_cpu]);		\
 		}							\
 		/* _held == IPF_PERCPU_IDX_INIT: no lock held, no-op */	\
 	} while (0)
@@ -1796,7 +1789,7 @@ typedef struct ipfrwlock_percpu {
 		(_cpu_idx) = IPF_PERCPU_IDX_INIT;			\
 		if (_held == IPF_WRITE_SENTINEL) {			\
 			int _i;						\
-			int _wcpu_exit = IPF_CPU_INDEX;			\
+			int _wcpu_exit = (int)mycpu();			\
 			/* Fire before any slot is released -- lock    \
 			 * still fully held, full KDB state preserved. */\
 			IPF_ASSERT_ISR_INTBASE((x), _wcpu_exit);	\
@@ -1807,7 +1800,8 @@ typedef struct ipfrwlock_percpu {
 		} else if (_held >= 0 && _held < IPF_MAX_CPUS) {	\
 			if ((x)->ipf_cpu_lk[_held] != NULL)		\
 				drw_lock_done((x)->ipf_cpu_lk[_held]);	\
-			i_enable((x)->ipfc_isr[_held]);			\
+			int _real_cpu = (int)mycpu();			\
+			i_enable((x)->ipfc_isr[_real_cpu]);		\
 		}							\
 	} while (0)
 
@@ -1859,14 +1853,15 @@ extern void *getcaller3(void);
 #  define READ_ENTER_PERCPU(x, _cpu_idx)				\
 	do {								\
 		int _isr = i_disable(PL_IMP);				\
-		(_cpu_idx) = IPF_CPU_INDEX;				\
-		(x)->ipfc_isr[(_cpu_idx)] = _isr;			\
+		int _real_cpu = (int)mycpu();				\
+		(_cpu_idx) = _real_cpu % IPF_MAX_CPUS;			\
+		(x)->ipfc_isr[_real_cpu] = _isr;			\
 		if ((x)->ipf_cpu_lk[(_cpu_idx)] != NULL)		\
 			drw_lock_read((x)->ipf_cpu_lk[(_cpu_idx)]);	\
-		(x)->ipfc_caller[(_cpu_idx)]  = getcaller();		\
-		(x)->ipfc_caller2[(_cpu_idx)] = getcaller2();		\
-		(x)->ipfc_caller3[(_cpu_idx)] = getcaller3();		\
-		(x)->ipfc_tid[(_cpu_idx)]     = thread_self();		\
+		(x)->ipfc_caller[_real_cpu]  = getcaller();		\
+		(x)->ipfc_caller2[_real_cpu] = getcaller2();		\
+		(x)->ipfc_caller3[_real_cpu] = getcaller3();		\
+		(x)->ipfc_tid[_real_cpu]     = thread_self();		\
 	} while (0)
 
 /*
@@ -1886,7 +1881,7 @@ extern void *getcaller3(void);
 	do {								\
 		int _i;							\
 		int _wisr = i_disable(PL_IMP);				\
-		int _wcpu = IPF_CPU_INDEX;				\
+		int _wcpu = (int)mycpu();				\
 		(x)->ipfc_isr[_wcpu]     = _wisr;			\
 		(x)->ipfc_caller[_wcpu]  = getcaller();			\
 		(x)->ipfc_caller2[_wcpu] = getcaller2();		\
